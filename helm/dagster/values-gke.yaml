@@ -1,0 +1,278 @@
+# GKE Deployment Values (Scratch)
+# This configuration sets up Dagster to use an existing GKE cluster, Cloud SQL instance, GCS bucket, and Workload Identity.
+
+global:
+  # Use a separate secret for PostgreSQL credentials
+  postgresqlSecretName: "dagster-postgresql-secret"
+  dagsterHome: "/opt/dagster/dagster_home"
+  
+  # IMPORTANT: Set your GCP service account name for Workload Identity
+  # Format: SERVICE_ACCOUNT_NAME@PROJECT_ID.iam.gserviceaccount.com
+  # serviceAccountName: ""
+
+# Disable image pull secrets if using public images
+imagePullSecrets: []
+
+####################################################################################################
+# Service Account Configuration for Workload Identity
+####################################################################################################
+serviceAccount:
+  create: false
+  # Name of the Kubernetes Service Account (KSA)
+  name: "marquez-ksa"
+  # Workload Identity: Links this KSA to your GCP Service Account (GSA)
+  annotations:
+    iam.gke.io/gcp-service-account: "flyte-app@client-dev-e301d.iam.gserviceaccount.com"
+
+####################################################################################################
+# Dagster Webserver with Cloud SQL Proxy Sidecar
+####################################################################################################
+dagsterWebserver:
+  replicaCount: 1
+  
+  # Specify the Dagster webserver image
+  image:
+    repository: "docker.io/dagster/dagster-celery-k8s"
+    tag: "1.11.14"
+    pullPolicy: Always
+  
+  # Disable the default PostgreSQL readiness check since we're using Cloud SQL Proxy
+  checkDbReadyInitContainer: false
+  
+  # Expose webserver via internal LoadBalancer (VPC-only access)
+  service:
+    type: LoadBalancer
+    port: 80
+    annotations:
+      cloud.google.com/load-balancer-type: "Internal"
+  
+  # Cloud SQL Proxy Sidecar - runs as an init container (K8s 1.29+)
+  extraPrependedInitContainers:
+    - name: cloud-sql-proxy
+      image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.8.0
+      restartPolicy: Always  # Makes this a sidecar in K8s 1.29+
+      args:
+        - "--structured-logs"
+        - "--port=5432"
+        - "client-dev-e301d:us-central1:data-engineering-ol-dev"
+      securityContext:
+        runAsNonRoot: true
+        allowPrivilegeEscalation: false
+      resources:
+        requests:
+          memory: "256Mi"
+          cpu: "100m"
+        limits:
+          memory: "512Mi"
+          cpu: "200m"
+
+  env:
+    # Optional: Set any additional environment variables
+    - name: DAGSTER_POSTGRES_HOST
+      value: "127.0.0.1"  # Cloud SQL Proxy runs on localhost
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 500m
+      memory: 1Gi
+
+####################################################################################################
+# Dagster Daemon with Cloud SQL Proxy Sidecar
+####################################################################################################
+dagsterDaemon:
+  enabled: true
+  
+  # Specify the Dagster daemon image
+  image:
+    repository: "docker.io/dagster/dagster-celery-k8s"
+    tag: "1.11.14"
+    pullPolicy: Always
+  
+  # Disable the default PostgreSQL readiness check
+  checkDbReadyInitContainer: false
+  
+  # Cloud SQL Proxy Sidecar
+  extraPrependedInitContainers:
+    - name: cloud-sql-proxy
+      image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.8.0
+      restartPolicy: Always  # Makes this a sidecar in K8s 1.29+
+      args:
+        - "--structured-logs"
+        - "--port=5432"
+        - "client-dev-e301d:us-central1:data-engineering-ol-dev"
+      securityContext:
+        runAsNonRoot: true
+        allowPrivilegeEscalation: false
+      resources:
+        requests:
+          memory: "256Mi"
+          cpu: "100m"
+        limits:
+          memory: "512Mi"
+          cpu: "200m"
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 500m
+      memory: 1Gi
+
+  runCoordinator:
+    enabled: true
+    type: QueuedRunCoordinator
+    config:
+      queuedRunCoordinator:
+        maxConcurrentRuns: 10
+
+####################################################################################################
+# PostgreSQL - External Cloud SQL Configuration
+####################################################################################################
+postgresql:
+  # Disable the bundled PostgreSQL chart - we're using Cloud SQL
+  enabled: false
+  
+  # PostgreSQL connection settings
+  # Host is localhost because Cloud SQL Proxy handles the connection
+  postgresqlHost: "127.0.0.1"
+  
+  # IMPORTANT: These MUST match your actual Cloud SQL database credentials
+  # Replace these values with your Cloud SQL database details
+  postgresqlUsername: "postgres"       # ← YOUR Cloud SQL username
+  postgresqlDatabase: "postgres"       # ← YOUR Cloud SQL database name
+  
+  # Password: NOT used when generatePostgresqlPasswordSecret is false
+  # The actual password comes from the Kubernetes secret you create (secrets.yaml)
+  postgresqlPassword: ""
+  
+  # PostgreSQL connection parameters
+  postgresqlParams: {}
+  
+  service:
+    port: 5432
+
+# Set to false to use your own secret (recommended for production)
+# When false, you must create a secret named "dagster-postgresql-secret" 
+# with key "postgresql-password" containing your actual Cloud SQL password
+generatePostgresqlPasswordSecret: false
+
+####################################################################################################
+# User Deployments with Cloud SQL Proxy
+####################################################################################################
+rbacEnabled: false  # set this to false after platform manual apply
+
+dagster-user-deployments:  # multiple code locations? 
+  enabled: true
+  enableSubchart: true
+  rbacEnabled: false
+  
+  deployments:
+    - name: "dagster-dbt"
+      image:
+        repository: "us-central1-docker.pkg.dev/client-dev-e301d/development-ml-repo/dagster-test"
+        tag: "latest"
+        pullPolicy: Always
+      
+      dagsterApiGrpcArgs:
+        - "--python-file"
+        - "/opt/dagster/app/src/dagster_test/definitions.py"
+      port: 3030
+
+      envSecrets:
+        - name: dbt-cloud-secret
+      
+      # Cloud SQL Proxy Sidecar for user code deployments
+      initContainers:
+        - name: cloud-sql-proxy
+          image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.8.0
+          restartPolicy: Always
+          args:
+            - "--structured-logs"
+            - "--port=5432"
+            - "client-dev-e301d:us-central1:data-engineering-ol-dev"
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu: "100m"
+            limits:
+              memory: "512Mi"
+              cpu: "200m"
+      
+      includeConfigInLaunchedRuns:
+        enabled: true
+      
+      resources:
+        requests:
+          cpu: 250m
+          memory: 512Mi
+        limits:
+          cpu: 500m
+          memory: 1Gi
+
+####################################################################################################
+# Run Launcher Configuration
+####################################################################################################
+runLauncher:
+  type: K8sRunLauncher
+  config:
+    k8sRunLauncher:
+      imagePullPolicy: "Always"
+      loadInclusterConfig: true
+      
+      # Optional: Add Cloud SQL Proxy to run pods as well
+      # Uncomment if your ops/assets need direct database access
+      # runK8sConfig:
+      #   podSpecConfig:
+      #     initContainers:
+      #       - name: cloud-sql-proxy
+      #         image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.8.0
+      #         restartPolicy: Always
+      #         args:
+      #           - "--structured-logs"
+      #           - "--port=5432"
+      #           - "YOUR_PROJECT_ID:YOUR_REGION:YOUR_INSTANCE_NAME"
+      #         securityContext:
+      #           runAsNonRoot: true
+      #           allowPrivilegeEscalation: false
+
+####################################################################################################
+# Compute Log Manager - Use GCS for logs
+####################################################################################################
+computeLogManager:
+  type: GCSComputeLogManager
+  config:
+    gcsComputeLogManager:
+      bucket: " client-dev-e301d-flyte-bucket"
+      localDir: "/tmp/dagster/logs"
+      prefix: "dagster-logs"
+      # Uses Workload Identity for authentication - no keys needed!
+
+####################################################################################################
+# Disable RabbitMQ and Redis (not needed for K8sRunLauncher)
+####################################################################################################
+rabbitmq:
+  enabled: false
+
+redis:
+  enabled: false
+  internal: false
+
+####################################################################################################
+# Data Retention
+####################################################################################################
+retention:
+  enabled: true
+  sensor:
+    purgeAfterDays:
+      skipped: 7
+  autoMaterialize:
+    purgeAfterDays:
+      skipped: 7
+
